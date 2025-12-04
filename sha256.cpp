@@ -1,4 +1,4 @@
-﻿
+
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +8,9 @@
 #include <sys/stat.h>
 #include <direct.h>
 #include <shlobj.h>   // per SHGetFolderPathA
+#include <unordered_map>
+#include <string>
+#include <vector>
 #pragma comment(lib, "shell32.lib")
 
 // OpenSSL
@@ -17,10 +20,22 @@
 #pragma comment(lib, "libcrypto.lib")
 
 #define BUFFER_SIZE (10*1024*1024)   // 10 MB buffer
-
+static char g_json_path[MAX_PATH] = { 0 };
 
 #define HASH_HEX_LENGTH 64          // SHA-256 → 64 caratteri
 #define HASH_DIGEST_LENGTH 32       // 256 bit = 32 byte
+
+static FILE* g_json_file = NULL;
+static int   g_first_entry = 1;
+static char g_root_folder[MAX_PATH] = { 0 };   // ← aggiungi questa
+static int g_serious_read_error = 0;           // ← aggiungi dopo le altre globali
+
+struct HashInfo {
+    std::string path;
+    unsigned long long size;
+};
+static std::unordered_map<std::string, HashInfo> g_seen_hashes;
+static bool g_easter_egg_found = false;
 
 
 
@@ -76,10 +91,7 @@ static int compute_file_hash(const char* path, char hash_hex[HASH_HEX_LENGTH + 1
 }
 
 
-
-
-// ======================== GENERATE ========================
-int generate(const char* folder, char* out_json_path, size_t out_size)
+int generate_recursive(const char* folder)
 {
     WIN32_FIND_DATAA fd;
     HANDLE hFind;
@@ -87,169 +99,244 @@ int generate(const char* folder, char* out_json_path, size_t out_size)
     sprintf_s(search, "%s\\*.*", folder);
 
     hFind = FindFirstFileA(search, &fd);
-    if (hFind == INVALID_HANDLE_VALUE) {
-        printf("Cartella non trovata\n");
-        return 1;
-    }
-
-    const char* preferred_json_path = out_json_path;           // ← aggiunto
-    strcpy_s(out_json_path, out_size, preferred_json_path);    // percorso iniziale
-
-    FILE* json = NULL;
-    errno_t err = fopen_s(&json, preferred_json_path, "w");
-
-    if (err != 0 || json == NULL) {
-        // Fallback Desktop
-        char desktop[MAX_PATH];
-        SHGetFolderPathA(NULL, CSIDL_DESKTOP, NULL, 0, desktop);
-        const char* folder_name = strrchr(folder, '\\');
-        folder_name = folder_name ? folder_name + 1 : folder;
-
-        sprintf_s(out_json_path, out_size, "%s\\sha256_of_%s.json", desktop, folder_name);
-        printf("Permesso negato nella cartella originale → salvo su Desktop:\n%s\n", out_json_path);
-
-        if (fopen_s(&json, out_json_path, "w") != 0 || json == NULL) {
-            printf("Impossibile creare il JSON nemmeno sul Desktop!\n");
-            FindClose(hFind);
-            return 1;
-        }
-    }
-
-    fprintf(json, "[\n");
-    int first = 1;
+    if (hFind == INVALID_HANDLE_VALUE) return 0;
 
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (fd.cFileName[0] == '.') continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+            char subdir[MAX_PATH];
+            sprintf_s(subdir, "%s\\%s", folder, fd.cFileName);
+            generate_recursive(subdir);
+            continue;
+        }
 
         char fullpath[MAX_PATH];
         sprintf_s(fullpath, "%s\\%s", folder, fd.cFileName);
 
-        // salta il file JSON stesso
-        const char* json_name = strrchr(out_json_path, '\\');
-        json_name = json_name ? json_name + 1 : out_json_path;
+        // Salta il file JSON
+        const char* json_name = strrchr(g_json_path, '\\');
+        json_name = json_name ? json_name + 1 : g_json_path;
         if (_stricmp(fd.cFileName, json_name) == 0) continue;
 
-        char hash_hex[HASH_HEX_LENGTH + 1] = { 0 };   // 65 byte
+        char hash_hex[65] = { 0 };
         unsigned long long size = 0;
 
-        printf("\nCalcolo: %s ", fd.cFileName);
+        printf("\nHashing: %-60s ", fullpath);
+        fflush(stdout);
+
         if (!compute_file_hash(fullpath, hash_hex, &size)) {
-            printf("→ ERRORE lettura\n");
+            // ERRORE GRAVE DI LETTURA
+            g_serious_read_error = 1;
+            printf("\033[31mERRORE GRAVE LETTURA DISCO\033[0m\n");
+
+            const char* rel_path = fullpath + strlen(g_root_folder) + 1;
+
+            if (!g_first_entry) fprintf(g_json_file, ",\n");
+            fprintf(g_json_file,
+                "  {\"file\":\"%s\",\"sha256\":\"READ_ERROR_DISK_FAILURE\",\"size\":0,\"error\":\"cannot_read_file\"}",
+                rel_path);
+            fflush(g_json_file);  // ← salva subito
+            g_first_entry = 0;
             continue;
         }
 
-        if (!first) fprintf(json, ",\n");
-        fprintf(json, "  {\"file\":\"%s\",\"sha256\":\"%s\",\"size\":%llu}",
-            fd.cFileName, hash_hex, size);
-        first = 0;
+        // Successo → scrivi e flusha
+// SUCCESSO: hash calcolato correttamente
+        const char* rel_path = fullpath + strlen(g_root_folder) + 1;
+        std::string hash_str = hash_hex;
+
+        // EASTER EGG: controlla se questo hash è già stato visto con dimensione diversa
+        auto it = g_seen_hashes.find(hash_str);
+        if (it != g_seen_hashes.end() && it->second.size != size) {
+            if (!g_easter_egg_found) {
+                printf("\n\n\033[33m┌────────────────────────────────────────────────────────────┐\033[0m\n");
+                printf("\033[33m│                  C'È UN UOVO DI PASQUA!!!                  │\033[0m\n");
+                printf("\033[33m│   SHA-256 COLLISION TROVATA (1 su 10⁷⁷ probabilità!)       │\033[0m\n");
+                printf("\033[33m└────────────────────────────────────────────────────────────┘\033[0m\n\n");
+                g_easter_egg_found = true;
+            }
+
+            printf("\033[35mCOLLISIONE SHA-256!\033[0m\n");
+            printf("   Hash: %s\n", hash_hex);
+            printf("   File 1: %s (size: %llu)\n", it->second.path.c_str(), it->second.size);
+            printf("   File 2: %s (size: %llu)\n\n", rel_path, size);
+        }
+
+        // Salva questo hash (sovrascrive se stesso, va bene)
+        g_seen_hashes[hash_str] = { rel_path, size };
+
+        // Scrivi nel JSON
+        if (!g_first_entry) fprintf(g_json_file, ",\n");
+        fprintf(g_json_file, "  {\"file\":\"%s\",\"sha256\":\"%s\",\"size\":%llu}",
+            rel_path, hash_hex, size);
+        fflush(g_json_file);
+        g_first_entry = 0;
+
+        printf("\033[32mOK\033[0m");
 
     } while (FindNextFileA(hFind, &fd));
 
-    fprintf(json, "\n]\n");
-    fclose(json);
     FindClose(hFind);
-    printf("\n\nJSON creato correttamente: %s\n", out_json_path);
     return 0;
 }
 
+int generate(const char* folder, char* out_json_path, size_t out_size)
+{
+    char clean_folder[MAX_PATH];
+    strcpy_s(clean_folder, folder);
+    size_t len = strlen(clean_folder);
+    if (len > 0 && clean_folder[len - 1] == '\\') clean_folder[len - 1] = 0;
 
+    // Salva globalmente il percorso del JSON
+    strcpy_s(g_json_path, out_json_path);
+
+    FILE* json = NULL;
+    if (fopen_s(&json, out_json_path, "w") != 0 || !json) {
+        char desktop[MAX_PATH];
+        SHGetFolderPathA(NULL, CSIDL_DESKTOP, NULL, 0, desktop);
+        const char* folder_name = strrchr(clean_folder, '\\');
+        folder_name = folder_name ? folder_name + 1 : clean_folder;
+        sprintf_s(out_json_path, out_size, "%s\\sha256_of_%s.json", desktop, folder_name);
+        strcpy_s(g_json_path, out_json_path);  // aggiorna globale
+        printf("Permessi negati, salvo su Desktop:\n%s\n", out_json_path);
+        if (fopen_s(&json, out_json_path, "w") != 0 || !json) {
+            printf("Impossibile creare JSON!\n");
+            return 1;
+        }
+    }
+    // Variabili globali per la ricorsione
+    // static FILE* g_json_file = NULL;
+    // static int   g_first_entry = 1;
+    g_json_file = json;
+    g_first_entry = 1;
+
+    fprintf(json, "[\n");
+    generate_recursive(clean_folder);
+    fprintf(json, "\n]\n");
+    fclose(json);
+
+    if (g_easter_egg_found) {
+        printf("\n\033[33m✨ SHA-256 COLLISION RILEVATA! Sei tra i pochissimi al mondo! ✨\033[0m\n");
+        printf("   → Hai appena trovato una collisione crittografica reale.\n");
+        printf("   → Contatta un crittografo: potresti vincere un premio o entrare nella storia!\n\n");
+    }
+
+    g_seen_hashes.clear();  // libera memoria
+
+    if (g_serious_read_error) {
+        printf("\n\n\033[31mATTENZIONE: RILEVATI ERRORI GRAVI DI LETTURA DISCO\033[0m\n");
+        printf("→ Alcuni file non sono stati letti (settore danneggiato, cavo, disco in crash)\n");
+        printf("→ Questi sono segnalati nel JSON con \"sha256\":\"READ_ERROR_DISK_FAILURE\"\n");
+    }
+    else {
+        printf("\n\n\033[32mTutti i file elaborati correttamente.\033[0m\n");
+    }
+
+    printf("JSON salvato (aggiornato in tempo reale): %s\n", out_json_path);
+}
 // ======================== VERIFY ========================
-
 
 int verify(const char* folder, const char* json_path)
 {
-    // Carica tutto il JSON
-    char* json_content = NULL;
-    long json_size = 0;
-
     FILE* f = NULL;
     if (fopen_s(&f, json_path, "rb") != 0 || !f) {
-        printf("Impossibile aprire JSON per verifica\n");
+        printf("Impossibile aprire il file JSON: %s\n", json_path);
         return 1;
     }
-    fseek(f, 0, SEEK_END);
-    json_size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    json_content = (char*)malloc(json_size + 1);
-    if (!json_content) { fclose(f); return 1; }
-    fread(json_content, 1, json_size, f);
-    json_content[json_size] = 0;
-    fclose(f);
 
-    int errors = 0;
+    fseek(f, 0, SEEK_END);
+    long file_size = ftell(f);
+    if (file_size <= 0 || file_size > 50 * 1024 * 1024) {
+        fclose(f);
+        printf("File JSON troppo grande o corrotto.\n");
+        return 1;
+    }
+    fseek(f, 0, SEEK_SET);
+
+    char* json_content = (char*)malloc((size_t)file_size + 1);
+    if (!json_content) { fclose(f); printf("Memoria insufficiente\n"); return 1; }
+
+    size_t read_bytes = fread(json_content, 1, (size_t)file_size, f);
+    fclose(f);
+    if (read_bytes != (size_t)file_size) {
+        free(json_content);
+        printf("Errore lettura JSON\n");
+        return 1;
+    }
+    json_content[file_size] = 0;
+
+    int missing = 0, corrupted = 0, disk_error = 0;
     char* pos = json_content;
 
-    printf("Inizio verifica...\n\n");
+    printf("Inizio verifica integrita' (anche tra anni)...\n\n");
 
     while (1) {
-        // Cerca {"file":"
         pos = strstr(pos, "{\"file\":\"");
         if (!pos) break;
         pos += 9;
 
-        // Estrai nome file
         char* end_quote = strchr(pos, '"');
         if (!end_quote) break;
         *end_quote = 0;
-        char filename[260];
-        strcpy_s(filename, pos);
+        char rel_path[512];
+        strcpy_s(rel_path, pos);
         *end_quote = '"';
         pos = end_quote + 1;
 
-        // Cerca "sha256":"
         pos = strstr(pos, "\"sha256\":\"");
         if (!pos) break;
         pos += 10;
 
-        // Estrai MD5 atteso (32 caratteri)
-        char expected_hash[HASH_HEX_LENGTH + 1] = { 0 };
-        strncpy_s(expected_hash, pos, 32);
+        char expected_hash[65] = { 0 };
+        strncpy_s(expected_hash, pos, 64);
+        pos += 64;
 
-        // Vai oltre l'MD5
-        pos += 32;
-
-        // Costruisci percorso completo
+        // Ricostruisci percorso completo
         char fullpath[MAX_PATH];
-        sprintf_s(fullpath, "%s\\%s", folder, filename);
+        sprintf_s(fullpath, "%s\\%s", folder, rel_path);
 
-        // Calcola MD5 attuale
-        char current_hash[HASH_HEX_LENGTH + 1] = { 0 };
-        unsigned long long dummy = 0;
-        printf("Verifica: %-50s ", filename);
-        fflush(stdout);
+        char current_hash[65] = { 0 };
 
-        if (!compute_file_hash(fullpath, current_hash, &dummy)) {
-            printf("-> FILE MANCANTE\n");
-            errors++;
+        printf("%-60s ", rel_path);
+
+        // Tenta lettura
+        if (!compute_file_hash(fullpath, current_hash, NULL)) {
+            // Qui dentro compute_file_hash fallisce solo se fopen/fread falliscono
+            // → ERRORE GRAVE DI LETTURA DISCO
+            printf("\033[31mERRORE LETTURA DISCO\033[0m\n");
+            disk_error++;
             continue;
         }
 
-        if (strncpy_s(expected_hash, pos, HASH_HEX_LENGTH) == 0) {
-            printf(" OK\n");
+        // File letto → controlla hash
+        if (_stricmp(current_hash, expected_hash) == 0) {
+            printf("\033[32mOK\033[0m\n");
         }
         else {
-            printf(" FALLITO!\n");
-            printf("    Atteso : %s\n", expected_hash);
-            printf("    Trovato: %s\n", current_hash);
-            errors++;
+            printf("\033[33mCORROTTO\033[0m (hash diverso)\n");
+            corrupted++;
         }
     }
 
     free(json_content);
 
     printf("\n=== VERIFICA COMPLETATA ===\n");
-    if (errors == 0) {
-        printf("Tutti i file sono integri.\n");
+    if (missing + corrupted + disk_error == 0) {
+        printf("\033[32mTUTTI I FILE SONO INTEGRI E LETTURA OK!\033[0m\n");
     }
     else {
-        printf("%d file corrotti o mancanti!\n", errors);
-        printf("Premi INVIO per uscire...");
+        if (disk_error) {
+            printf("\033[31mATTENZIONE: %d file con ERRORE GRAVE DI LETTURA DISCO!\033[0m\n", disk_error);
+            printf("   → Settori danneggiati, cavo, disco in crash o supporto deteriorato\n");
+        }
+        if (corrupted) printf("\033[33m%d file corrotti (contenuto modificato)\033[0m\n", corrupted);
+        if (missing)   printf("\033[35m%d file mancanti\033[0m\n", missing);
+
+        printf("\nPremi INVIO per uscire...");
         getchar();
     }
-    return errors ? 1 : 0;
+    return (disk_error || corrupted || missing) ? 1 : 0;
 }
-
 
 int main(int argc, char* argv[])
 {
@@ -260,12 +347,14 @@ int main(int argc, char* argv[])
 
     char* folder = argv[1];
     const char* mode = argv[2];
-
+    char json_path[MAX_PATH];
     // Costruisci percorso teorico
+    // char* folder_name = strrchr(folder, '\\');
+    // folder_name = folder_name ? folder_name + 1 : (char*)folder;
+
+    
     char* folder_name = strrchr(folder, '\\');
     folder_name = folder_name ? folder_name + 1 : (char*)folder;
-
-    char json_path[MAX_PATH];
     sprintf_s(json_path, "%s\\sha256_of_%s.json", folder, folder_name);
 
     if (_stricmp(mode, "generate") == 0) {
@@ -305,6 +394,8 @@ int main(int argc, char* argv[])
         return 1;
     }
 }
+
+
 
 
 
